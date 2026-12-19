@@ -12,6 +12,8 @@
 
 Run with no arguments it prints the menu. The Settings items in that menu run it again with
 `toggle <row>`, `set <key> <json value>`, `pick <row> <hamster>` or `edit`, which change the config file below.
+The Eject items run it with `eject <mount point> <volume identity>`.
+The cloud menu can `hide <row>` or request a confirmed `disconnect <remote> <backend>`.
 """
 
 import base64
@@ -19,19 +21,25 @@ import functools
 import glob
 import json
 import os
+import plistlib
 import re
 import shutil
 import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, unquote
+from xml.parsers.expat import ExpatError
 
 SCRIPT = os.path.abspath(__file__)
+BUILD = os.path.join(os.path.dirname(os.path.realpath(SCRIPT)), ".build")
+PANEL = os.path.join(BUILD, "Cheekbar")
+DISKUTIL = "/usr/sbin/diskutil"
 CONFIG_PATH = os.path.expanduser("~/.config/cheekbar/config.json")
 DEFAULTS = {
     "hidden": [],  # row names left out of the menu
@@ -40,6 +48,7 @@ DEFAULTS = {
     "title_format": "size",  # that figure as a "size", as "percent" used, or "both"; percent needs a total
     "numbers": "free",  # which figure each row leads with: "free" or "used"
     "icloud_plan_gb": 0,  # macOS reports only what is left, so the plan size has to come from you
+    "yellow_pct": 80,
     "warn_pct": 90,  # fill level that turns a row red, and its hamster and the menu bar icon solid
     "hamsters": {},  # row name -> the hamster drawn for it; a new row is given one no other row has
 }
@@ -49,6 +58,9 @@ TIMEOUT = 15  # seconds allowed per external command
 CELLS = 6
 PLAIN = "emojize=false symbolize=false"
 STYLE = "font=Menlo size=12 " + PLAIN
+# Light and dark RGB pairs for both renderers. A deeper gold keeps yellow legible on light menus.
+YELLOW = {"light": 0x8B6100, "dark": 0xFFD353}
+RED = {"light": 0xC12A29, "dark": 0xFF7068}
 
 # The hamsters are drawn in one ink, which macOS chooses, so they differ in how opaque their fur is.
 CLEAR, LIGHT, MID, DARK, INK = 0, 48, 96, 136, 255
@@ -107,9 +119,13 @@ def with_defaults(saved):
         config[key] = [str(item) for item in config[key]] if isinstance(config[key], list) else list(DEFAULTS[key])
     if config["numbers"] != "used":
         config["numbers"] = "free"
-    for key in ("icloud_plan_gb", "warn_pct"):
+    for key in ("icloud_plan_gb", "yellow_pct", "warn_pct"):
         if not isinstance(config[key], (int, float)) or isinstance(config[key], bool):
             config[key] = DEFAULTS[key]
+    if not 0 < config["warn_pct"] <= 100:
+        config["warn_pct"] = DEFAULTS["warn_pct"]
+    if not 0 <= config["yellow_pct"] < config["warn_pct"]:
+        config["yellow_pct"] = min(DEFAULTS["yellow_pct"], max(0, config["warn_pct"] - 10))
     picks = config["hamsters"] if isinstance(config["hamsters"], dict) else {}
     config["hamsters"] = {str(name): kind for name, kind in picks.items() if isinstance(kind, str) and kind in HAMSTERS}
     return config
@@ -131,7 +147,9 @@ def change(command, *args):
         return
     config = load_config()
     args = [unquote(arg) for arg in args]
-    if command == "toggle" and len(args) == 2 and isinstance(DEFAULTS.get(args[0]), list):
+    if command == "hide" and len(args) == 1:
+        config["hidden"] = sorted(set(config["hidden"]) | {args[0]})
+    elif command == "toggle" and len(args) == 2 and isinstance(DEFAULTS.get(args[0]), list):
         config[args[0]] = sorted(set(config[args[0]]) ^ {args[1]})
     elif command == "set" and len(args) == 2 and args[0] in DEFAULTS:
         config[args[0]] = json.loads(args[1])
@@ -153,10 +171,10 @@ except (OSError, ValueError) as error:
 HIDDEN = set(CONFIG["hidden"])
 
 
-def run(args):
+def run(args, timeout=TIMEOUT):
     """Run a command; return (ok, stdout, stderr) and never raise."""
     try:
-        done = subprocess.run(args, capture_output=True, timeout=TIMEOUT, encoding="utf-8", errors="replace")
+        done = subprocess.run(args, capture_output=True, timeout=timeout, encoding="utf-8", errors="replace")
         return done.returncode == 0, done.stdout, done.stderr
     except (OSError, subprocess.SubprocessError) as exc:
         return False, "", str(exc)
@@ -248,6 +266,7 @@ def local_rows():
         rows.append({
             "name": boot_name() if path == "/" else os.path.basename(path),
             "path": path,
+            "device": match.group(1),
             "pool": container.group() if container else path,  # volumes of one APFS container share its space
             "total": total,
             # Total minus available: an APFS volume's own count leaves out its siblings in the container.
@@ -257,12 +276,74 @@ def local_rows():
     return rows
 
 
+def disk_info(target):
+    ok, out, _ = run([DISKUTIL, "info", "-plist", target])
+    if not ok:
+        return {}
+    try:
+        info = plistlib.loads(out.encode("utf-8"))
+    except (ValueError, plistlib.InvalidFileException, ExpatError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def physical_disks(info):
+    """Resolve an APFS volume through its physical stores and a plain volume through its parent."""
+    if "APFSContainerReference" in info:
+        parents = [disk_info(store["APFSPhysicalStore"]).get("ParentWholeDisk")
+                   for store in info.get("APFSPhysicalStores", [])]
+    else:
+        parents = [info.get("ParentWholeDisk")]
+    if all(disk and re.fullmatch(r"disk\d+", disk) for disk in parents):
+        return set(parents)
+    return set()
+
+
+def eject_target(path, startup_disks):
+    if not startup_disks or not os.path.isabs(path) or path == "/":
+        return None
+    info = disk_info(path)
+    if info.get("MountPoint") != path:
+        return None
+    disks = physical_disks(info)
+    if len(disks) != 1 or disks & startup_disks:
+        return None
+    disk, = disks
+    whole = disk_info(disk)
+    if whole.get("VirtualOrPhysical") != "Physical" or not (
+        whole.get("WholeDisk") and whole.get("Ejectable") and whole.get("RemovableMediaOrExternalDevice")
+    ):
+        return None
+    uuid = info.get("VolumeUUID") or info.get("DiskUUID") or ""
+    return disk, f"{info['DeviceIdentifier']}:{uuid}"
+
+
+def eject(encoded_path, encoded_identity):
+    path, identity = unquote(encoded_path), unquote(encoded_identity)
+    target = eject_target(path, physical_disks(disk_info("/")))
+    if target and target[1] == identity:
+        ok, out, err = run([DISKUTIL, "eject", target[0]])
+        if ok:
+            return
+        reason = (err or out).strip() or "macOS could not eject the disk."
+    else:
+        reason = "The volume is no longer available for eject. Reopen the menu and try again."
+    ok, _, err = run([
+        "/usr/bin/osascript", "-e", "on run argv", "-e",
+        'display alert "Could not eject disk" message (item 1 of argv) as warning',
+        "-e", "end run", "--", f"{os.path.basename(path)}\n\n{reason}",
+    ])
+    if not ok:
+        print(f"{reason}\n{err}", file=sys.stderr)
+
+
 def icloud_rows():
     _, out, err = run(["/usr/bin/brctl", "quota"])
+    row = {"name": "iCloud", "cloud": {"provider": "icloud"}}
     match = re.search(r"(\d+) bytes of quota remaining", out)
     if not match:
-        return [{"name": "iCloud", "note": "unavailable", "detail": last_line(err or out)}]
-    row = {"name": "iCloud", "free": int(match.group(1))}
+        return [dict(row, note="unavailable", detail=last_line(err or out))]
+    row["free"] = int(match.group(1))
     if CONFIG["icloud_plan_gb"]:
         row["total"] = CONFIG["icloud_plan_gb"] * 1024 ** 3
         row["used"] = max(0, row["total"] - row["free"])
@@ -306,7 +387,8 @@ def google_drive_rows():
     rows = []
     pattern = os.path.expanduser("~/Library/Application Support/Google/DriveFS/[0-9]*/metadata_sqlite_db")
     for database in sorted(glob.glob(pattern)):
-        row = {"name": "Google Drive", "action": "href=https://drive.google.com/drive/quota"}
+        row = {"name": "Google Drive", "cloud": {"provider": "googleDrive"},
+               "action": "href=https://drive.google.com/drive/quota"}
         if rows:
             row["name"] += f" {len(rows) + 1}"
         try:
@@ -326,35 +408,89 @@ def google_drive_rows():
     return rows
 
 
+def rclone_path():
+    fallbacks = ("/opt/homebrew/bin/rclone", "/usr/local/bin/rclone")  # SwiftBar's PATH has no Homebrew
+    return shutil.which("rclone") or next((path for path in fallbacks if os.access(path, os.X_OK)), None)
+
+
+def remotes(exe):
+    """Read names and provider types without reading any credentials."""
+    ok, out, _ = run([exe, "listremotes", "--json"])
+    if ok:
+        try:
+            return {item["name"] + ":": item["type"] for item in json.loads(out)}
+        except (ValueError, KeyError, TypeError):
+            pass
+    # Older versions only support the plain listing.
+    _, out, _ = run([exe, "listremotes"])
+    return {name.strip(): "" for name in out.splitlines() if name.strip().endswith(":")}
+
+
+def can_disconnect(exe, remote):
+    ok, out, _ = run([exe, "backend", "features", remote])
+    try:
+        return ok and json.loads(out)["Features"]["Disconnect"] is True
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def disconnect(encoded_remote, encoded_backend):
+    remote, backend = unquote(encoded_remote), unquote(encoded_backend)
+    message = (f"This revokes rclone access to {remote} ({backend}). "
+               "Other apps and sync jobs using this authorization may stop working.")
+    ok, answer, _ = run([
+        "/usr/bin/osascript", "-e", "on run argv", "-e",
+        'set reply to display alert "Disconnect cloud storage?" message (item 1 of argv) as warning '
+        'buttons {"Cancel", "Disconnect"} default button "Cancel" cancel button "Cancel"',
+        "-e", "return button returned of reply", "-e", "end run", "--", message,
+    ], timeout=None)
+    if not ok or answer.strip() != "Disconnect":
+        return
+    # The panel may predate a rename, removal or backend change.
+    exe = rclone_path()
+    reason = "The remote changed or no longer supports disconnect. Refresh Cheekbar and try again."
+    if exe and backend and remotes(exe).get(remote) == backend and can_disconnect(exe, remote):
+        ok, out, err = run([exe, "config", "disconnect", remote])
+        if ok:
+            return
+        reason = last_line(err or out) or "rclone could not disconnect the remote."
+    run(["/usr/bin/osascript", "-e", "on run argv", "-e",
+         'display alert "Could not disconnect" message (item 1 of argv) as warning',
+         "-e", "end run", "--", f"{remote}\n\n{reason}"], timeout=None)
+
+
 def rclone_rows():
     """One row per configured rclone remote, from `rclone about`."""
-    fallbacks = ("/opt/homebrew/bin/rclone", "/usr/local/bin/rclone")  # SwiftBar's PATH has no Homebrew
-    exe = shutil.which("rclone") or next((path for path in fallbacks if os.access(path, os.X_OK)), None)
+    exe = rclone_path()
     if not exe:
         return []
-    _, out, _ = run([exe, "listremotes"])
-    remotes = [name.strip() for name in out.splitlines() if name.strip().endswith(":")]
+    configured = remotes(exe)
 
     def about(remote):
         row = {"name": remote[:-1]}
         if row["name"] in HIDDEN:
             return row  # still listed under Settings, but not worth a network call
+        backend = configured[remote]
+        row["cloud"] = dict(provider="rclone", executable=exe, remote=remote, backend=backend)
         ok, out, err = run([exe, "about", remote, "--json"])
         try:
             quota = json.loads(out) if ok else None
         except ValueError:
             quota = None
+        if backend and os.access(PANEL, os.X_OK) and "config reconnect" not in err:
+            row["cloud"]["canDisconnect"] = can_disconnect(exe, remote)
         if isinstance(quota, dict):
             return with_quota(row, quota.get("total"), quota.get("used"), quota.get("free"))
         if "config reconnect" in err:
             row["note"] = "rclone sign-in expired, click to reconnect"
+            row["reconnect"] = [exe, "config", "reconnect", remote]
             row["action"] = f'bash="{exe}" param1=config param2=reconnect param3="{remote}" terminal=true'
         else:
             row["note"], row["detail"] = "unavailable", last_line(err)
         return row
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(about, remotes))
+        return list(pool.map(about, configured))
 
 
 def collect(sources, binary=False):
@@ -369,18 +505,30 @@ def collect(sources, binary=False):
     return rows
 
 
-def line(row, name_width):
-    """One row of the menu. Its sizes go in a badge, which macOS draws at the right edge of the menu, in
-    the column it keeps for submenu arrows. As text they would stop short of that column and leave it blank.
-    """
-    text = row["name"] + " " * (name_width - width(row["name"])) + " "
+def tint(pct):
+    if pct is None:
+        return None
+    if pct >= CONFIG["warn_pct"]:
+        return RED
+    if pct >= CONFIG["yellow_pct"]:
+        return YELLOW
+    return None
+
+
+def menu_color(color):
+    return f' color=#{color["light"]:06x},#{color["dark"]:06x}' if color else ""
+
+
+def display_row(row, percent_width=3):
+    """Format once for the SwiftBar menu and the hover panel."""
+    meter, tip = "", ""
     pct, (amount, word) = fill(row), figure(row)
-    over = pct is not None and pct >= CONFIG["warn_pct"]
-    badge, extra = "", " color=red" if over else ""
+    color = tint(pct)
+    badge = ""
     if row.get("note"):
-        text += row["note"]
+        meter = row["note"]
     elif amount is None:
-        text += "no quota reported"
+        meter = "no quota reported"
     elif pct is None:
         badge = f"{size(amount, row['binary'])} {word}"
     else:
@@ -392,40 +540,51 @@ def line(row, name_width):
             figures.append(("/ " if figures else "of ") + total)
         parts = (
             "█" * cells + "░" * (CELLS - cells) if "bar" in CONFIG["columns"] else "",
-            f"{pct:.0f}%".rjust(3) if "percent" in CONFIG["columns"] else "",
+            f"{pct:.0f}%".rjust(percent_width) if "percent" in CONFIG["columns"] else "",
         )
-        text += " ".join(part for part in parts if part)
+        meter = " ".join(part for part in parts if part)
         badge = " ".join(figures)
         free = size(row["total"] - row["used"], row["binary"])
-        extra += f' tooltip="{used} used, {free} free of {total}"'
-    if badge:
-        extra += f' badge="{badge}"'
-    image = portrait(row["hamster"], level(row), over)
+        tip = f"{used} used, {free} free of {total}"
+    return dict(name=row["name"], meter=meter, amount=badge, tint=color, cloud=row.get("cloud"),
+                tip=row.get("detail") or tip, image=hamster(row["hamster"], level(row), color == RED, wide=True),
+                href=row["action"][5:] if row.get("action", "").startswith("href=") else None,
+                reconnect=row.get("reconnect"), eject=row.get("eject"))
+
+
+def line(row, name_width, display):
+    text = row["name"] + " " * (name_width - width(row["name"])) + " " + display["meter"]
+    extra = menu_color(display["tint"])
+    if display["tip"] and not row.get("detail"):
+        extra += f' tooltip="{display["tip"]}"'
+    if display["amount"]:
+        extra += f' badge="{display["amount"]}"'
+    image = portrait(display["image"])
     return f"{text.rstrip()} | {STYLE} {row.get('action', 'refresh=true')}{extra}{image}"
 
 
 def summed(listed, group):
-    """What a section's listed rows add up to, as (heading text, tooltip parameter); empty with nothing to add.
+    """What a section's listed rows add up to, as (summary, percent used, tooltip).
 
     Volumes of one APFS container each report all of it, so a pool counts once. `group` is every
     row of the section: one that is hidden or reports no total is named as not counted.
     """
     counted = [row for row in listed if fill(row) is not None]
     if not counted:
-        return "", ""
+        return "", None, ""
     pools = {row.get("pool", index): row for index, row in enumerate(counted)}.values()
     binary = counted[0]["binary"]
     used, total = (sum(row[key] for row in pools) for key in ("used", "total"))
     free, whole, word = size(total - used, binary), size(total, binary), CONFIG["numbers"]
     amount = size(used, binary) if word == "used" else free
     # Bars and percentages are always fill, so the percentage says so where the amount beside it is free space.
-    text = f" · {word}  {amount} / {whole}  {100 * used / total:.0f}%" + ("" if word == "used" else " used")
+    text = f" · {word}  {amount} / {whole}"
     tip = f"{size(used, binary)} used, {free} free of {whole}"
     missed = [row["name"] for row in group if row not in counted]
     if missed:
         text += f"  ({len(counted)} of {len(group)})"
         tip += ". Not counted: " + ", ".join(missed).replace('"', "'")
-    return text, f' tooltip="{tip}"'
+    return text, 100 * used / total, tip
 
 
 def setting(label, checked, *args):
@@ -439,45 +598,99 @@ def setting(label, checked, *args):
     return f'{label} | bash="{SCRIPT}" {params} terminal=false refresh=true {PLAIN}{mark}'
 
 
-def settings_lines(rows, shown, title_name):
-    def choice(key, value, label):
-        return "----" + setting(label, CONFIG[key] == value, "set", key, json.dumps(value))
+def mark_ejectable(rows):
+    candidates = [
+        row for row in rows
+        if row.get("path") != "/" and re.fullmatch(r"/dev/disk\d+(?:s\d+)*", row.get("device", ""))
+    ]
+    if not candidates:
+        return
+    startup_disks = physical_disks(disk_info("/"))
+    for row in candidates:
+        target = eject_target(row["path"], startup_disks)
+        if target:
+            row["eject"] = ["eject", row["path"], target[1]]
 
-    yield "Settings"
-    yield "--Show"
-    for row in rows:
-        yield "----" + setting(row["name"], row["name"] not in HIDDEN, "toggle", "hidden", row["name"])
-    yield "--Hamster"
-    for row in rows:
-        yield f"----{row['name']} | {PLAIN}"
-        for kind in HAMSTERS:
-            picked = setting(kind, row["hamster"] == kind, "pick", row["name"], kind)
-            yield f"------{picked}{portrait(kind, level(row))}"
-    yield "--Columns"
-    labels = ("Bar", "Percent used", CONFIG["numbers"].capitalize() + " space", "Total")
-    for key, label in zip(COLUMNS, labels):
-        yield "----" + setting(label, key in CONFIG["columns"], "toggle", "columns", key)
-    yield "--Menu bar"
-    yield "----" + setting("Icon only", title_name == "", "set", "title", json.dumps(""))
+
+def settings(rows, shown, title_name):
+    """Both menus use the same choices, checkmarks and script arguments."""
+    def choice(key, value, label):
+        return dict(label=label, checked=CONFIG[key] == value, args=["set", key, json.dumps(value)])
+
+    def toggle(key, value, label):
+        selected = value in CONFIG[key]
+        return dict(label=label, checked=not selected if key == "hidden" else selected,
+                    args=["toggle", key, value])
+
+    def picks(row):
+        return [dict(label=kind, checked=row["hamster"] == kind,
+                     args=["pick", row["name"], kind], image=hamster(kind, level(row), wide=True))
+                for kind in HAMSTERS]
+
+    titles = [choice("title", "", "Icon only")]
     for row in shown:
         if figure(row)[0] is not None:
-            yield "----" + setting(row["name"], row["name"] == title_name, "set", "title", json.dumps(row["name"]))
-    yield "--Menu bar format"
-    yield choice("title_format", "size", "Size")
-    yield choice("title_format", "percent", "Percent used")
-    yield choice("title_format", "both", "Size and percent")
-    yield "--Numbers"
-    yield choice("numbers", "free", "Free space")
-    yield choice("numbers", "used", "Used space")
-    yield "--iCloud plan"
-    for gigabytes, label in ICLOUD_PLANS:
-        yield choice("icloud_plan_gb", gigabytes, label)
+            titles.append(dict(label=row["name"], checked=row["name"] == title_name,
+                               args=["set", "title", json.dumps(row["name"])]))
+    labels = ("Bar", "Percent used", CONFIG["numbers"].capitalize() + " space", "Total")
+    plans = [choice("icloud_plan_gb", gb, label) for gb, label in ICLOUD_PLANS]
     if CONFIG["icloud_plan_gb"] not in dict(ICLOUD_PLANS):
-        yield f"----Custom: {size(CONFIG['icloud_plan_gb'] * 1024 ** 3, binary=True)} | checked=true refresh=true"
-    yield "--Warn at"
-    for percent in sorted({80, 90, 95, CONFIG["warn_pct"]}):
-        yield choice("warn_pct", percent, f"{percent:g}%")
-    yield "--" + setting("Edit config file", False, "edit")
+        custom = size(CONFIG["icloud_plan_gb"] * 1024 ** 3, binary=True)
+        plans.append(dict(label=f"Custom: {custom}", checked=True))
+    yellow, red = CONFIG["yellow_pct"], CONFIG["warn_pct"]
+    thresholds = sorted({50, 60, 70, 75, 80, 85, 90, 95, 100, yellow, red})
+    warnings = [
+        dict(label=f"Yellow · {yellow:g}%", children=[
+            choice("yellow_pct", p, f"{p:g}%") for p in thresholds if p < red]),
+        dict(label=f"Red · {red:g}%", children=[
+            choice("warn_pct", p, f"{p:g}%") for p in thresholds if p > yellow]),
+    ]
+    return [
+        dict(label="Show", children=[toggle("hidden", r["name"], r["name"]) for r in rows]),
+        dict(label="Hamster", children=[dict(label=r["name"], children=picks(r)) for r in rows]),
+        dict(label="Columns", children=[toggle("columns", k, label) for k, label in zip(COLUMNS, labels)]),
+        dict(label="Menu bar", children=titles),
+        dict(label="Menu bar format", children=[choice("title_format", "size", "Size"),
+                                                 choice("title_format", "percent", "Percent used"),
+                                                 choice("title_format", "both", "Size and percent")]),
+        dict(label="Numbers", children=[choice("numbers", "free", "Free space"),
+                                        choice("numbers", "used", "Used space")]),
+        dict(label="iCloud plan", children=plans),
+        dict(label="Warn at", children=warnings),
+        dict(label="Edit config file", args=["edit"]),
+    ]
+
+
+def settings_lines(items, prefix="--"):
+    for item in items:
+        label = item["label"]
+        if "children" in item:
+            yield prefix + label + (" | " + PLAIN if prefix != "--" else "")
+            yield from settings_lines(item["children"], prefix + "--")
+        elif "args" in item:
+            text = setting(label, item.get("checked"), *item["args"])
+            yield prefix + text + (portrait(item["image"]) if "image" in item else "")
+        else:
+            yield prefix + label + " | checked=true refresh=true"
+
+
+def panel_action(sections, options, updated):
+    """Publish a complete snapshot before routing left clicks to the optional native panel."""
+    if not os.access(PANEL, os.X_OK):
+        return ""
+    snapshot = dict(sections=sections, settings=options, updated=updated, configError=CONFIG_ERROR)
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=BUILD, delete=False) as handle:
+            try:
+                json.dump(snapshot, handle)
+                handle.flush()
+                os.replace(handle.name, os.path.join(BUILD, "menu.json"))
+            finally:
+                if os.path.exists(handle.name):
+                    os.unlink(handle.name)
+    except OSError:
+        return ""
+    return f' bash="{PANEL}" terminal=false'
 
 
 def png(rows, scale):
@@ -535,13 +748,13 @@ def hamster(kind, level, solid=False, wide=False, gap=0):
     return base64.b64encode(png(rows, 2)).decode()
 
 
-def portrait(kind, level, solid=False):
+def portrait(image):
     """Line parameters for a hamster in the dropdown, at the width every level shares.
 
     The size is spelled out because SwiftBar on macOS 26 and later otherwise shrinks a dropdown image
     wider than 16 points, and a pixel drawing blurs at a fraction of its size.
     """
-    return f" templateImage={hamster(kind, level, solid, True)} width={2 * WIDE} height=14"  # reach has 14 rows
+    return f" templateImage={image} width={2 * WIDE} height=14"  # reach has 14 rows
 
 
 def level(row):
@@ -597,38 +810,57 @@ def main():
     # The menu bar shows the hamster of the row it names, or the startup disk's when it shows the icon alone.
     gauge = subject or next((row for row in shown if row.get("path") == "/"), None)
     kind = gauge["hamster"] if gauge else next(iter(HAMSTERS))
-    warn = any((fill(row) or 0) >= CONFIG["warn_pct"] for row in shown)
-    print(f"{title} | templateImage={hamster(kind, level(gauge), solid=warn, gap=3 if title else 0)}")
-
+    fills = [fill(row) for row in shown]
+    warn = any(tint(pct) == RED for pct in fills)
+    icon = hamster(kind, level(gauge), solid=warn, gap=3 if title else 0)
+    mark_ejectable(shown)
+    options = settings(rows, shown, title_name)
+    updated = time.strftime("%H:%M")
     name_width = max((width(row["name"]) for row in shown), default=0)
+    percent_width = max([3] + [len(f"{pct:.0f}%") for pct in fills if pct is not None])
+    panel_sections, lines = [], []
     for heading, group in sections:
         listed = [row for row in group if row in shown]
         if not listed:
             continue
-        print("---")
-        total, tip = summed(listed, group)
-        if total:
-            heading += total
-        elif "amount" in CONFIG["columns"]:
-            heading += " · " + CONFIG["numbers"]
-        # No fixed colour: a menu takes on the tone of what is behind it, and only the system's own
-        # text colour follows. The action keeps SwiftBar from dimming the line as a disabled item.
-        print(f"{heading} | size=11 refresh=true{tip}")
-        for row in listed:
-            print(line(row, name_width))
+        total, pct, tip = summed(listed, group)
+        if not total and "amount" in CONFIG["columns"]:
+            total = " · " + CONFIG["numbers"]
+        tooltip = f' tooltip="{tip}"' if tip else ""
+        percent = "" if pct is None else f"{pct:.0f}%" + (" used" if CONFIG["numbers"] == "free" else "")
+        badge = f' badge="{percent}"' if percent else ""
+        lines.extend(["---", f"{heading}{total} | size=11 refresh=true{tooltip}{badge}{menu_color(tint(pct))}"])
+        displays = [display_row(row, percent_width) for row in listed]
+        panel_sections.append(dict(title=heading, summary=total, percent=percent, tint=tint(pct), tip=tip, rows=displays))
+        for row, display in zip(listed, displays):
+            lines.append(line(row, name_width, display))
             if row.get("detail"):
-                print(f"--{clean(row['detail'])[:200]} | size=11 refresh=true {PLAIN}")
+                lines.append(f"--{clean(row['detail'])[:200]} | size=11 refresh=true {PLAIN}")
+    action = panel_action(panel_sections, options, updated)
+    print(f"{title} | templateImage={icon}{action}")
+    for item in lines:
+        print(item)
     print("---")
     if CONFIG_ERROR:
         tip = clean(CONFIG_ERROR).replace('"', "'")
         print(setting("Config file has an error, defaults in use. Click to fix", False, "edit") + f' color=red tooltip="{tip}"')
-    print("\n".join(settings_lines(rows, shown, title_name)))
-    print(f'Refresh | refresh=true tooltip="Updated {time.strftime("%H:%M")}"')
+    ejectable = [row for row in shown if "eject" in row]
+    if ejectable:
+        print("Eject Disks | sfimage=eject")
+        for row in ejectable:
+            print("--" + setting(row["name"], False, *row["eject"]))
+    print("Settings")
+    print("\n".join(settings_lines(options)))
+    print(f'Refresh | refresh=true tooltip="Updated {updated}"')
 
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) > 1:
+        if len(sys.argv) > 1 and sys.argv[1] == "eject":
+            eject(*sys.argv[2:])
+        elif len(sys.argv) == 4 and sys.argv[1] == "disconnect":
+            disconnect(*sys.argv[2:])
+        elif len(sys.argv) > 1:
             change(*sys.argv[1:])
         else:
             main()
